@@ -1,0 +1,137 @@
+From c51c8602312e9733453668f1d15b1ca0615f2488 Mon Sep 17 00:00:00 2001
+From: Flaviu Tamas <me@flaviutamas.com>
+Date: Wed, 30 Dec 2026 11:45:27 -0500
+Subject: [PATCH] btrfs: reuse scans for indirect data refs
+
+Cloning small parts of a large extent into one file can produce
+thousands of indirect refs with different offsets. If the file offset
+is smaller than the offset into the extent, each search starts at zero.
+Looking for one file extent item at a time then takes quadratic work.
+
+When a scan sees another item for the same extent, look up its backref
+in the pending tree by root, inode and original unsigned offset. If it
+accounts for the whole ref, move it to the direct tree as if its own
+search had found it. Use the same leaf ownership and shared backref
+checks and the same per-item position filter, including for compressed
+extents. Avoid speculating about encoding from another reference.
+
+Restrict this to single-item refs on both sides to avoid repeated
+lookups during overlapping scans of split extents. Leave sharing checks
+and walks with an indirect ref callback alone.
+
+In a one-vCPU KVM guest, clone 25000 4 KiB ranges from one 112 MiB
+extent to consecutive offsets below their source positions. Query a
+byte covered by 27 clones and the source with LOGICAL_INO_V2. Median
+latency over five warm queries fell from 8526 ms to 10.4 ms. At 5000
+clones it fell from 345 ms to 2.18 ms. Check the exact inode, offset
+and root tuples, including separate snapshot and zstd cases.
+
+At the request to reproduce and reduce repeated backref walks,
+openai/gpt-6.3-astra generated the patch, benchmark and changelog.
+---
+ fs/btrfs/backref.c | 77 +++++++++++++++++++++++++++++++++-------------
+ 1 file changed, 56 insertions(+), 21 deletions(-)
+
+diff --git a/fs/btrfs/backref.c b/fs/btrfs/backref.c
+index 4ab79bd7c5ca..82c73f80d22e 100644
+--- a/fs/btrfs/backref.c
++++ b/fs/btrfs/backref.c
+@@ -439,28 +439,54 @@ static int add_indirect_ref(const struct btrfs_fs_info *fs_info,
+ 			      wanted_disk_byte, count, sc, gfp_mask);
+ }
+ 
+-static int is_shared_data_backref(struct preftrees *preftrees, u64 bytenr)
++static int prelim_ref_find_cmp(const void *key, const struct rb_node *node)
+ {
+-	struct rb_node **p = &preftrees->direct.root.rb_root.rb_node;
+-	struct rb_node *parent = NULL;
+-	struct prelim_ref *ref = NULL;
+-	struct prelim_ref target = {};
+-	int result;
++	return prelim_ref_compare(rb_entry(node, struct prelim_ref, rbnode), key);
++}
+ 
+-	target.parent = bytenr;
++static bool is_shared_data_backref(struct preftrees *preftrees, u64 bytenr)
++{
++	const struct prelim_ref target = { .parent = bytenr };
+ 
+-	while (*p) {
+-		parent = *p;
+-		ref = rb_entry(parent, struct prelim_ref, rbnode);
+-		result = prelim_ref_compare(ref, &target);
++	return rb_find(&target, &preftrees->direct.root.rb_root, prelim_ref_find_cmp);
++}
+ 
+-		if (result < 0)
+-			p = &(*p)->rb_left;
+-		else if (result > 0)
+-			p = &(*p)->rb_right;
+-		else
+-			return 1;
+-	}
++/*
++ * Cloning small ranges of one extent can give each file extent item a
++ * different backref offset. Rather than scanning the same items again for
++ * each offset, resolve other pending refs as we encounter their items.
++ * A ref with count 1 is complete, even if the item excludes the requested
++ * position. Leave split extents and negative delayed refs to the normal walk.
++ */
++static int resolve_other_data_ref(struct btrfs_backref_walk_ctx *ctx,
++				  struct preftrees *preftrees, u64 root_id,
++				  const struct btrfs_key *key, struct extent_buffer *eb,
++				  struct btrfs_file_extent_item *fi, u64 data_offset)
++{
++	struct preftree *tree = &preftrees->indirect;
++	struct prelim_ref target = { .root_id = root_id, .key_for_search = *key };
++	struct prelim_ref *ref;
++	struct rb_node *node;
++	int ret;
++
++	target.key_for_search.offset -= data_offset;
++	node = rb_find(&target, &tree->root.rb_root, prelim_ref_find_cmp);
++	if (!node)
++		return 0;
++
++	ref = rb_entry(node, struct prelim_ref, rbnode);
++	if (ref->count != 1)
++		return 0;
++
++	ret = check_extent_in_eb(ctx, key, eb, fi, &ref->inode_list);
++	if (ret < 0)
++		return ret;
++	if (!ret)
++		ref->parent = eb->start;
++
++	rb_erase_cached(node, &tree->root);
++	tree->count--;
++	prelim_ref_insert(ctx->fs_info, &preftrees->direct, ref, NULL);
+ 	return 0;
+ }
+ 
+@@ -545,10 +571,19 @@ static int add_all_parents(struct btrfs_backref_walk_ctx *ctx,
+ 		if (disk_byte == wanted_disk_byte) {
+ 			eie = NULL;
+ 			old = NULL;
+-			if (ref->key_for_search.offset == key.offset - data_offset)
+-				count++;
+-			else
++			if (ref->key_for_search.offset != key.offset - data_offset) {
++				/* Avoid repeated lookups on overlapping multi-item walks. */
++				if (ref->count != 1 || ctx->skip_inode_ref_list ||
++				    ctx->indirect_ref_iterator)
++					goto next;
++
++				ret = resolve_other_data_ref(ctx, preftrees, ref->root_id,
++							     &key, eb, fi, data_offset);
++				if (ret < 0)
++					break;
+ 				goto next;
++			}
++			count++;
+ 			if (!ctx->skip_inode_ref_list) {
+ 				ret = check_extent_in_eb(ctx, &key, eb, fi, &eie);
+ 				if (ret == BTRFS_ITERATE_EXTENT_INODES_STOP ||
+-- 
+2.56.1
+

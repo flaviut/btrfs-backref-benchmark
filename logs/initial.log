@@ -1,0 +1,24 @@
+BENCH scale-500                  n=500   hits=1     median_ms=   0.361 samples_ns=353167,354300,361002,365539,366972
+BENCH scale-500-ignore           n=500   hits=501   median_ms=   0.401 samples_ns=397907,399190,401072,408676,413535
+BENCH scale-500-commit           n=500   hits=1     median_ms=   0.449 samples_ns=425045,448407,448827,455740,477017
+BENCH scale-1000                 n=1000  hits=1     median_ms=   0.567 samples_ns=561578,566146,566797,570794,591171
+BENCH scale-2500                 n=2500  hits=1     median_ms=   1.230 samples_ns=1151756,1212745,1230206,1249080,1257114
+BENCH scale-5000                 n=5000  hits=1     median_ms=   1.963 samples_ns=1954473,1959151,1963088,2257812,2376393
+BENCH scale-10000                n=10000 hits=1     median_ms=   4.115 samples_ns=3790795,3842278,4114681,4494666,5015211
+BENCH scale-25000                n=25000 hits=28    median_ms=  10.133 samples_ns=10025734,10065144,10132805,10213639,10865196
+BENCH scale-25000-high           n=25000 hits=24974 median_ms=  14.553 samples_ns=14489195,14552738,14557767
+BENCH scale-25000-snap           n=25000 hits=56    median_ms=  10.193 samples_ns=10150847,10193432,10218036
+BENCH decreasing-10000           n=10000 hits=2     median_ms=2932.034 samples_ns=2925930526,2932033829,2944395730
+BENCH decreasing-10000-ignore    n=10000 hits=10001 median_ms=2903.723 samples_ns=2886077424,2903723355,2915812011
+BENCH decreasing-10000-commit    n=10000 hits=2     median_ms=2914.867 samples_ns=2911278342,2914866721,2915142480
+BENCH split-4000-hit             n=4000  hits=3     median_ms=  50.269 samples_ns=50166615,50201480,50269408,50286880,50777023
+BENCH split-4000-miss            n=4000  hits=1     median_ms=  50.383 samples_ns=50345751,50359938,50383352,50450318,51309286
+BENCH split-4000-ignore          n=4000  hits=4001  median_ms=  52.232 samples_ns=51769082,52077443,52231994,52508474,53650896
+BENCH split-4000-delayed-drop    n=4000  hits=3     median_ms=  44.325 samples_ns=44285378,44325414,44543114
+BENCH split-4000-snap-cow        n=4000  hits=6     median_ms=  44.180 samples_ns=43990022,44024347,44180261,44234513,44257847
+BENCH mixed-1024-snap-cow        n=1024  hits=1026  median_ms=   1.480 samples_ns=1467583,1471381,1479656,1498642,1753533
+BENCH mixed-1024-snap-ignore     n=1024  hits=2050  median_ms=   1.297 samples_ns=1288236,1295028,1296912,1302102,1308735
+BENCH zstd-500                   n=500   hits=501   median_ms=   0.472 samples_ns=466859,469484,471538,474404,495413
+BENCH zstd-500-ignore            n=500   hits=501   median_ms=   0.422 samples_ns=408420,411996,422355,427615,475996
+BENCH zstd-500-commit            n=500   hits=501   median_ms=   0.412 samples_ns=407047,409762,411846,417166,419250
+COMPLETE

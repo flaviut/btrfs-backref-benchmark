@@ -1,0 +1,446 @@
+#!/usr/bin/env bash
+# Self-contained KVM benchmark and correctness test for btrfs indirect data
+# backref resolution (BTRFS_IOC_LOGICAL_INO_V2).
+#
+# Usage:
+#   ./benchmark_backref.sh /path/to/bzImage
+#
+# Requirements on host:
+#   gcc, ldd, cpio, mkfs.btrfs, qemu-system-x86_64 (with KVM; set ACCEL=tcg to disable)
+set -euo pipefail
+
+if [ $# -lt 1 ]; then
+	echo "Usage: $0 /path/to/bzImage" >&2
+	exit 1
+fi
+
+KERNEL=$(realpath "$1")
+QEMU="${QEMU:-qemu-system-x86_64}"
+ACCEL="${ACCEL:-kvm}"
+TIMEOUT="${TIMEOUT:-600}"
+
+for cmd in gcc ldd cpio mkfs.btrfs "$QEMU"; do
+	if ! command -v "$cmd" >/dev/null 2>&1; then
+		echo "Error: required tool '$cmd' not found in PATH" >&2
+		exit 1
+	fi
+done
+
+if [ "$ACCEL" = "kvm" ] && [ ! -r /dev/kvm ]; then
+	echo "Warning: /dev/kvm not accessible; set ACCEL=tcg to run without KVM" >&2
+fi
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/btrfs-backref-bench.XXXXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+
+cat > "$WORK/bench.c" <<'EOF'
+#define _GNU_SOURCE
+#include <assert.h>
+#include <fcntl.h>
+#include <linux/btrfs.h>
+#include <linux/fiemap.h>
+#include <linux/fs.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/reboot.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef BTRFS_LOGICAL_INO_ARGS_IGNORE_OFFSET
+#define BTRFS_LOGICAL_INO_ARGS_IGNORE_OFFSET (1ULL << 0)
+#endif
+#ifndef BTRFS_LOGICAL_INO_ARGS_COMMIT_ROOT
+#define BTRFS_LOGICAL_INO_ARGS_COMMIT_ROOT (1ULL << 1)
+#endif
+
+#define OK(x)                       \
+	do {                        \
+		if ((x) < 0) {      \
+			perror(#x); \
+			exit(1);    \
+		}                   \
+	} while (0)
+
+#define B 4096ULL
+#define SIZE (112 * 1024 * 1024)
+#define MAX 25000
+#define BUF (4 * 1024 * 1024)
+
+static char source[SIZE];
+static unsigned long long addr, ino, dst;
+static unsigned long long pos[MAX];
+
+static unsigned long long now_ns(void)
+{
+	struct timespec t;
+	OK(clock_gettime(CLOCK_MONOTONIC, &t));
+	return (unsigned long long)t.tv_sec * 1000000000ULL + t.tv_nsec;
+}
+
+static int cmp_u64(const void *a, const void *b)
+{
+	const unsigned long long *x = a, *y = b;
+	return (*x > *y) - (*x < *y);
+}
+
+static void query(int fd, int n, unsigned long long target, int flags,
+		  int compressed, int reps, int snap, const char *name)
+{
+	struct btrfs_data_container *c = calloc(1, BUF);
+	assert(c);
+	struct btrfs_ioctl_logical_ino_args q = {
+		.logical = addr + target,
+		.size = BUF,
+		.inodes = (unsigned long)c,
+		.flags = flags,
+	};
+	unsigned long long times[11];
+	unsigned char seen[2][MAX + 1];
+	int all = compressed || !!(flags & BTRFS_LOGICAL_INO_ARGS_IGNORE_OFFSET);
+	int expected = 1;
+
+	assert(reps >= 1 && reps <= 11);
+	for (int i = 0; i < n; i++)
+		expected += (pos[i] != ~0ULL) && (all || pos[i] == target / B);
+
+	/* r == 0 is warm-up; r == 1..reps are measured samples */
+	for (int r = 0; r <= reps; r++) {
+		memset(seen, 0, sizeof(seen));
+		unsigned long long t0 = now_ns();
+		OK(ioctl(fd, BTRFS_IOC_LOGICAL_INO_V2, &q));
+		unsigned long long dt = now_ns() - t0;
+		if (r > 0)
+			times[r - 1] = dt;
+
+		if (c->elem_missed || c->bytes_missing ||
+		    c->elem_cnt != (unsigned int)(3 * expected * (1 + snap))) {
+			fprintf(stderr,
+				"FAIL %s: missed=%u bytes_missing=%u cnt=%u expected=%d\n",
+				name, c->elem_missed, c->bytes_missing,
+				c->elem_cnt, 3 * expected * (1 + snap));
+			exit(1);
+		}
+		for (unsigned int j = 0; j < c->elem_cnt; j += 3) {
+			unsigned long long id = c->val[j], off = c->val[j + 1],
+					   root = c->val[j + 2];
+			assert(root == 5 || (snap && root == 256));
+			int i = n;
+			if (id == ino) {
+				assert(off == (all ? 0 : target));
+			} else {
+				assert(id == dst &&
+				       off / B < (unsigned long long)n &&
+				       off % B == (all ? 0 : target % B));
+				i = off / B;
+				assert(pos[i] != ~0ULL);
+				assert(all || pos[i] == target / B);
+			}
+			assert(!seen[root != 5][i]++);
+		}
+	}
+
+	qsort(times, reps, sizeof(*times), cmp_u64);
+	printf("BENCH %-26s n=%-5d hits=%-5u median_ms=%8.3f samples_ns=",
+	       name, n, c->elem_cnt / 3, times[reps / 2] / 1e6);
+	for (int r = 0; r < reps; r++)
+		printf("%s%llu", r ? "," : "", times[r]);
+	puts("");
+	free(c);
+}
+
+static void setup_source(int *s_out, int *d_out, int compressed)
+{
+	int size = compressed ? 131072 : SIZE;
+	int s = open("src", O_CREAT | O_EXCL | O_RDWR, 0600);
+	int d = open("dst", O_CREAT | O_EXCL | O_RDWR, 0600);
+	OK(s);
+	OK(d);
+	struct stat st;
+	OK(fstat(s, &st));
+	ino = st.st_ino;
+	OK(fstat(d, &st));
+	dst = st.st_ino;
+
+	memset(source, 42, size);
+	assert(write(s, source, size) == size);
+	OK(syncfs(s));
+
+	struct {
+		struct fiemap fm;
+		struct fiemap_extent fe[4];
+	} map = { .fm = { .fm_length = ~0ULL, .fm_extent_count = 4 } };
+	OK(ioctl(s, FS_IOC_FIEMAP, &map));
+	addr = map.fe[0].fe_physical;
+	assert(map.fm.fm_mapped_extents == 1 &&
+	       map.fe[0].fe_length == (unsigned long long)size &&
+	       !!(map.fe[0].fe_flags & FIEMAP_EXTENT_ENCODED) == compressed);
+
+	*s_out = s;
+	*d_out = d;
+}
+
+static void run_scale(void)
+{
+	int s, d;
+	setup_source(&s, &d, 0);
+	unsigned long long target = 25999 * B + 17;
+
+	for (int i = 0; i < MAX; i++) {
+		pos[i] = (i < MAX - 27) ? 26000 : 25999;
+		struct file_clone_range r = {
+			.src_fd = s,
+			.src_offset = pos[i] * B,
+			.src_length = B,
+			.dest_offset = i * B,
+		};
+		OK(ioctl(d, FICLONERANGE, &r));
+		int n = i + 1;
+		if (n == 500 || n == 1000 || n == 2500 || n == 5000 ||
+		    n == 10000 || n == MAX) {
+			char label[32];
+			OK(syncfs(s));
+			snprintf(label, sizeof(label), "scale-%d", n);
+			query(s, n, target, 0, 0, 5, 0, label);
+			if (n == 500) {
+				query(s, n, target,
+				      BTRFS_LOGICAL_INO_ARGS_IGNORE_OFFSET, 0,
+				      5, 0, "scale-500-ignore");
+				query(s, n, target,
+				      BTRFS_LOGICAL_INO_ARGS_COMMIT_ROOT, 0, 5,
+				      0, "scale-500-commit");
+			}
+		}
+	}
+	query(s, MAX, 26000 * B + 4095, 0, 0, 3, 0, "scale-25000-high");
+
+	int dir = open(".", O_RDONLY | O_DIRECTORY);
+	OK(dir);
+	struct btrfs_ioctl_vol_args_v2 snap = { .fd = dir, .name = "snap" };
+	OK(ioctl(dir, BTRFS_IOC_SNAP_CREATE_V2, &snap));
+	OK(syncfs(s));
+	query(s, MAX, target, 0, 0, 3, 1, "scale-25000-snap");
+	close(dir);
+	close(d);
+	close(s);
+}
+
+static void run_decreasing(void)
+{
+	int s, d;
+	setup_source(&s, &d, 0);
+	int n = 10000;
+
+	/* Strictly decreasing wrapped offsets: key.offset - data_offset = -(i+1)*B */
+	for (int i = 0; i < n; i++) {
+		pos[i] = 2 * i + 1;
+		struct file_clone_range r = {
+			.src_fd = s,
+			.src_offset = pos[i] * B,
+			.src_length = B,
+			.dest_offset = i * B,
+		};
+		OK(ioctl(d, FICLONERANGE, &r));
+	}
+	OK(syncfs(s));
+	query(s, n, (2 * 9999 + 1) * B + 13, 0, 0, 3, 0, "decreasing-10000");
+	query(s, n, (2 * 9999 + 1) * B + 13,
+	      BTRFS_LOGICAL_INO_ARGS_IGNORE_OFFSET, 0, 3, 0,
+	      "decreasing-10000-ignore");
+	query(s, n, (2 * 5000 + 1) * B + 7, BTRFS_LOGICAL_INO_ARGS_COMMIT_ROOT,
+	      0, 3, 0, "decreasing-10000-commit");
+	close(d);
+	close(s);
+}
+
+static void run_split(void)
+{
+	int s, d;
+	setup_source(&s, &d, 0);
+	int n = 4000;
+
+	/* 500 wrapped refs x count=8 each, spread across multiple leaves */
+	for (int i = 0; i < n; i++) {
+		int g = i % 500;
+		pos[i] = 20000 + g + i;
+		struct file_clone_range r = {
+			.src_fd = s,
+			.src_offset = pos[i] * B,
+			.src_length = B,
+			.dest_offset = i * B,
+		};
+		OK(ioctl(d, FICLONERANGE, &r));
+	}
+	OK(syncfs(s));
+	query(s, n, 22000 * B + 123, 0, 0, 5, 0, "split-4000-hit");
+	query(s, n, 100 * B + 5, 0, 0, 5, 0, "split-4000-miss");
+	query(s, n, 22000 * B + 123, BTRFS_LOGICAL_INO_ARGS_IGNORE_OFFSET, 0, 5,
+	      0, "split-4000-ignore");
+
+	/* Unsynced hole punch creates live delayed DROP refs */
+	for (int i = 0; i < 1000; i += 2) {
+		OK(fallocate(d, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+			     i * B, B));
+		pos[i] = ~0ULL;
+	}
+	query(s, n, 22000 * B + 123, 0, 0, 3, 0, "split-4000-delayed-drop");
+	OK(syncfs(s));
+
+	int dir = open(".", O_RDONLY | O_DIRECTORY);
+	OK(dir);
+	struct btrfs_ioctl_vol_args_v2 snap = { .fd = dir, .name = "snap" };
+	OK(ioctl(dir, BTRFS_IOC_SNAP_CREATE_V2, &snap));
+	OK(syncfs(s));
+	/* CoW a middle leaf after snapshot */
+	{
+		struct file_clone_range r = {
+			.src_fd = s,
+			.src_offset = pos[2001] * B,
+			.src_length = B,
+			.dest_offset = 2001 * B,
+		};
+		OK(ioctl(d, FICLONERANGE, &r));
+	}
+	OK(syncfs(s));
+	query(s, n, 22000 * B + 123, 0, 0, 5, 1, "split-4000-snap-cow");
+	close(dir);
+	close(d);
+	close(s);
+}
+
+static void run_mixed(void)
+{
+	int s, d;
+	setup_source(&s, &d, 0);
+	int n = 1024;
+
+	for (int i = 0; i < n; i++) {
+		pos[i] = (i % 2) ? 17 : 200 + i % 8;
+		struct file_clone_range r = {
+			.src_fd = s,
+			.src_offset = pos[i] * B,
+			.src_length = B,
+			.dest_offset = i * B,
+		};
+		OK(ioctl(d, FICLONERANGE, &r));
+	}
+	OK(syncfs(s));
+	int dir = open(".", O_RDONLY | O_DIRECTORY);
+	OK(dir);
+	struct btrfs_ioctl_vol_args_v2 snap = { .fd = dir, .name = "snap" };
+	OK(ioctl(dir, BTRFS_IOC_SNAP_CREATE_V2, &snap));
+	OK(syncfs(s));
+	{
+		struct file_clone_range r = {
+			.src_fd = s,
+			.src_offset = pos[512] * B,
+			.src_length = B,
+			.dest_offset = 512 * B,
+		};
+		OK(ioctl(d, FICLONERANGE, &r));
+	}
+	OK(syncfs(s));
+	query(s, n, 17 * B + 4095, 0, 0, 5, 1, "mixed-1024-snap-cow");
+	query(s, n, 206 * B + 4095, BTRFS_LOGICAL_INO_ARGS_IGNORE_OFFSET, 0, 5,
+	      1, "mixed-1024-snap-ignore");
+	close(dir);
+	close(d);
+	close(s);
+}
+
+static void run_zstd(void)
+{
+	int s, d;
+	setup_source(&s, &d, 1);
+	int n = 500;
+
+	for (int i = 0; i < n; i++) {
+		pos[i] = 25;
+		struct file_clone_range r = {
+			.src_fd = s,
+			.src_offset = pos[i] * B,
+			.src_length = B,
+			.dest_offset = i * B,
+		};
+		OK(ioctl(d, FICLONERANGE, &r));
+	}
+	OK(syncfs(s));
+	query(s, n, 0, 0, 1, 5, 0, "zstd-500");
+	query(s, n, 0, BTRFS_LOGICAL_INO_ARGS_IGNORE_OFFSET, 1, 5, 0,
+	      "zstd-500-ignore");
+	query(s, n, 0, BTRFS_LOGICAL_INO_ARGS_COMMIT_ROOT, 1, 5, 0,
+	      "zstd-500-commit");
+	close(d);
+	close(s);
+}
+
+static void run_phase(const char *dev, const char *opts, void (*fn)(void))
+{
+	OK(mount(dev, "/mnt", "btrfs", 0, opts));
+	int pid = fork();
+	OK(pid);
+	if (!pid) {
+		OK(chdir("/mnt"));
+		fn();
+		_exit(0);
+	}
+	int status;
+	OK(waitpid(pid, &status, 0));
+	assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	OK(umount("/mnt"));
+}
+
+int main(void)
+{
+	setbuf(stdout, NULL);
+	assert(getpid() == 1);
+	puts("");
+	OK(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL));
+
+	run_phase("/dev/vda", NULL, run_scale);
+	run_phase("/dev/vdb", NULL, run_decreasing);
+	run_phase("/dev/vdc", NULL, run_split);
+	run_phase("/dev/vdd", NULL, run_mixed);
+	run_phase("/dev/vde", "compress-force=zstd", run_zstd);
+
+	puts("COMPLETE");
+	reboot(RB_POWER_OFF);
+	return 1;
+}
+EOF
+
+mkdir -p "$WORK"/root/{dev,proc,sys,mnt,bin}
+gcc -O2 "$WORK/bench.c" -o "$WORK/root/init"
+ldd "$WORK/root/init" | awk '{for(i=1;i<=NF;i++) if ($i~/^\//) print $i}' | while read -r f; do
+	install -D "$f" "$WORK/root$f"
+done
+(cd "$WORK/root" && find . | cpio -o -H newc --quiet > "$WORK/initrd")
+
+DRIVES=()
+for d in a b c d e; do
+	truncate -s 2G "$WORK/disk_$d"
+	mkfs.btrfs -q -f "$WORK/disk_$d"
+	DRIVES+=(-drive "file=$WORK/disk_$d,format=raw,if=virtio")
+done
+
+CPU_FLAGS=()
+if [ "$ACCEL" = "kvm" ]; then
+	CPU_FLAGS=(-accel kvm -cpu host)
+else
+	CPU_FLAGS=(-accel "$ACCEL")
+fi
+
+timeout "$TIMEOUT" "$QEMU" \
+	"${CPU_FLAGS[@]}" -m 2048 -smp 1 -no-reboot -nodefaults -nographic \
+	-serial stdio \
+	-kernel "$KERNEL" \
+	-initrd "$WORK/initrd" \
+	-append "console=ttyS0 panic=1 quiet" \
+	"${DRIVES[@]}" \
+	</dev/null | tee "$WORK/result"
+
+grep -q '^COMPLETE' "$WORK/result"
