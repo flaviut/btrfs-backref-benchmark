@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# Self-contained KVM benchmark and correctness test for btrfs indirect data
-# backref resolution (BTRFS_IOC_LOGICAL_INO_V2).
+# Self-contained KVM benchmark and correctness suite for btrfs indirect data
+# backref resolution (BTRFS_IOC_LOGICAL_INO_V2), covering wrapped offsets,
+# overlapping positive offsets, mixed wrapped+positive, split extents,
+# compressed extents, snapshots/CoW, delayed drops, and sparse non-overlapping
+# regression guards.
 #
 # Usage:
 #   ./benchmark_backref.sh /path/to/bzImage
@@ -71,9 +74,16 @@ cat > "$WORK/bench.c" <<'EOF'
 #define MAX 25000
 #define BUF (4 * 1024 * 1024)
 
+struct clone_rec {
+	unsigned long long file_off; /* in bytes */
+	unsigned long long data_off; /* in bytes, ~0ULL if punched */
+};
+
 static char source[SIZE];
 static unsigned long long addr, ino, dst;
 static unsigned long long pos[MAX];
+static struct clone_rec clones[MAX];
+static int nclones;
 
 static unsigned long long now_ns(void)
 {
@@ -86,6 +96,27 @@ static int cmp_u64(const void *a, const void *b)
 {
 	const unsigned long long *x = a, *y = b;
 	return (*x > *y) - (*x < *y);
+}
+
+static int cmp_rec(const void *a, const void *b)
+{
+	const struct clone_rec *x = a, *y = b;
+	return (x->file_off > y->file_off) - (x->file_off < y->file_off);
+}
+
+static int find_clone(unsigned long long file_off)
+{
+	int lo = 0, hi = nclones - 1;
+	while (lo <= hi) {
+		int mid = lo + (hi - lo) / 2;
+		if (clones[mid].file_off == file_off)
+			return mid;
+		if (clones[mid].file_off < file_off)
+			lo = mid + 1;
+		else
+			hi = mid - 1;
+	}
+	return -1;
 }
 
 static void query(int fd, int n, unsigned long long target, int flags,
@@ -145,7 +176,7 @@ static void query(int fd, int n, unsigned long long target, int flags,
 	}
 
 	qsort(times, reps, sizeof(*times), cmp_u64);
-	printf("BENCH %-26s n=%-5d hits=%-5u median_ms=%8.3f samples_ns=",
+	printf("BENCH %-28s n=%-5d hits=%-5u median_ms=%8.3f samples_ns=",
 	       name, n, c->elem_cnt / 3, times[reps / 2] / 1e6);
 	for (int r = 0; r < reps; r++)
 		printf("%s%llu", r ? "," : "", times[r]);
@@ -153,7 +184,74 @@ static void query(int fd, int n, unsigned long long target, int flags,
 	free(c);
 }
 
-static void setup_source(int *s_out, int *d_out, int compressed)
+static void query_clones(int fd, unsigned long long target, int flags, int reps,
+			 int snap, const char *name)
+{
+	struct btrfs_data_container *c = calloc(1, BUF);
+	assert(c);
+	struct btrfs_ioctl_logical_ino_args q = {
+		.logical = addr + target,
+		.size = BUF,
+		.inodes = (unsigned long)c,
+		.flags = flags,
+	};
+	unsigned long long times[11];
+	unsigned char seen[2][MAX + 1];
+	int all = !!(flags & BTRFS_LOGICAL_INO_ARGS_IGNORE_OFFSET);
+	int expected = 1;
+
+	qsort(clones, nclones, sizeof(*clones), cmp_rec);
+	for (int i = 0; i < nclones; i++)
+		expected += (clones[i].data_off != ~0ULL) &&
+			    (all || clones[i].data_off == (target / B) * B);
+
+	assert(reps >= 1 && reps <= 11);
+	for (int r = 0; r <= reps; r++) {
+		memset(seen, 0, sizeof(seen));
+		unsigned long long t0 = now_ns();
+		OK(ioctl(fd, BTRFS_IOC_LOGICAL_INO_V2, &q));
+		unsigned long long dt = now_ns() - t0;
+		if (r > 0)
+			times[r - 1] = dt;
+
+		if (c->elem_missed || c->bytes_missing ||
+		    c->elem_cnt != (unsigned int)(3 * expected * (1 + snap))) {
+			fprintf(stderr,
+				"FAIL %s: missed=%u bytes_missing=%u cnt=%u expected=%d\n",
+				name, c->elem_missed, c->bytes_missing,
+				c->elem_cnt, 3 * expected * (1 + snap));
+			exit(1);
+		}
+		for (unsigned int j = 0; j < c->elem_cnt; j += 3) {
+			unsigned long long id = c->val[j], off = c->val[j + 1],
+					   root = c->val[j + 2];
+			assert(root == 5 || (snap && root == 256));
+			int idx = nclones;
+			if (id == ino) {
+				assert(off == (all ? 0 : target));
+			} else {
+				unsigned long long base_off = (off / B) * B;
+				assert(id == dst);
+				assert(off % B == (all ? 0 : target % B));
+				idx = find_clone(base_off);
+				assert(idx >= 0 && clones[idx].data_off != ~0ULL);
+				assert(all ||
+				       clones[idx].data_off == (target / B) * B);
+			}
+			assert(!seen[root != 5][idx]++);
+		}
+	}
+
+	qsort(times, reps, sizeof(*times), cmp_u64);
+	printf("BENCH %-28s n=%-5d hits=%-5u median_ms=%8.3f samples_ns=",
+	       name, nclones, c->elem_cnt / 3, times[reps / 2] / 1e6);
+	for (int r = 0; r < reps; r++)
+		printf("%s%llu", r ? "," : "", times[r]);
+	puts("");
+	free(c);
+}
+
+static void setup_source(int *s_out, int *d_out, int *filler_out, int compressed)
 {
 	int size = compressed ? 131072 : SIZE;
 	int s = open("src", O_CREAT | O_EXCL | O_RDWR, 0600);
@@ -168,6 +266,13 @@ static void setup_source(int *s_out, int *d_out, int compressed)
 
 	memset(source, 42, size);
 	assert(write(s, source, size) == size);
+	if (filler_out) {
+		int f = open("filler", O_CREAT | O_EXCL | O_RDWR, 0600);
+		OK(f);
+		memset(source, 99, 4 * 1024 * 1024);
+		assert(write(f, source, 4 * 1024 * 1024) == 4 * 1024 * 1024);
+		*filler_out = f;
+	}
 	OK(syncfs(s));
 
 	struct {
@@ -180,14 +285,31 @@ static void setup_source(int *s_out, int *d_out, int compressed)
 	       map.fe[0].fe_length == (unsigned long long)size &&
 	       !!(map.fe[0].fe_flags & FIEMAP_EXTENT_ENCODED) == compressed);
 
+	nclones = 0;
 	*s_out = s;
 	*d_out = d;
+}
+
+static void add_clone(int s, int d, unsigned long long file_off,
+		      unsigned long long data_off)
+{
+	struct file_clone_range r = {
+		.src_fd = s,
+		.src_offset = data_off,
+		.src_length = B,
+		.dest_offset = file_off,
+	};
+	OK(ioctl(d, FICLONERANGE, &r));
+	assert(nclones < MAX);
+	clones[nclones].file_off = file_off;
+	clones[nclones].data_off = data_off;
+	nclones++;
 }
 
 static void run_scale(void)
 {
 	int s, d;
-	setup_source(&s, &d, 0);
+	setup_source(&s, &d, NULL, 0);
 	unsigned long long target = 25999 * B + 17;
 
 	for (int i = 0; i < MAX; i++) {
@@ -232,7 +354,7 @@ static void run_scale(void)
 static void run_decreasing(void)
 {
 	int s, d;
-	setup_source(&s, &d, 0);
+	setup_source(&s, &d, NULL, 0);
 	int n = 10000;
 
 	/* Strictly decreasing wrapped offsets: key.offset - data_offset = -(i+1)*B */
@@ -260,7 +382,7 @@ static void run_decreasing(void)
 static void run_split(void)
 {
 	int s, d;
-	setup_source(&s, &d, 0);
+	setup_source(&s, &d, NULL, 0);
 	int n = 4000;
 
 	/* 500 wrapped refs x count=8 each, spread across multiple leaves */
@@ -315,7 +437,7 @@ static void run_split(void)
 static void run_mixed(void)
 {
 	int s, d;
-	setup_source(&s, &d, 0);
+	setup_source(&s, &d, NULL, 0);
 	int n = 1024;
 
 	for (int i = 0; i < n; i++) {
@@ -355,7 +477,7 @@ static void run_mixed(void)
 static void run_zstd(void)
 {
 	int s, d;
-	setup_source(&s, &d, 1);
+	setup_source(&s, &d, NULL, 1);
 	int n = 500;
 
 	for (int i = 0; i < n; i++) {
@@ -374,6 +496,169 @@ static void run_zstd(void)
 	      "zstd-500-ignore");
 	query(s, n, 0, BTRFS_LOGICAL_INO_ARGS_COMMIT_ROOT, 1, 5, 0,
 	      "zstd-500-commit");
+	close(d);
+	close(s);
+}
+
+/* Positive-offset overlapping clones (positive mirror of scale-10000) */
+static void run_pos_overlap(void)
+{
+	int s, d;
+	setup_source(&s, &d, NULL, 0);
+	unsigned long long base = 100000ULL;
+	int n = 10000;
+
+	for (int i = 0; i < n; i++) {
+		unsigned long long data_blk = (i < n - 27) ? 26000 : 25999;
+		add_clone(s, d, (base + i) * B, data_blk * B);
+	}
+	OK(syncfs(s));
+	query_clones(s, 25999 * B + 17, 0, 3, 0, "pos-overlap-10000");
+	query_clones(s, 25999 * B + 17, BTRFS_LOGICAL_INO_ARGS_IGNORE_OFFSET, 3,
+		     0, "pos-overlap-10000-ignore");
+	query_clones(s, 25999 * B + 17, BTRFS_LOGICAL_INO_ARGS_COMMIT_ROOT, 3,
+		     0, "pos-overlap-10000-commit");
+	close(d);
+	close(s);
+}
+
+/* QCOW2-like interleaved positive overlapping refs with real filler items */
+static void run_pos_qcow2(void)
+{
+	int s, d, f;
+	setup_source(&s, &d, &f, 0);
+	unsigned long long base = 50000ULL;
+	unsigned int rng = 0x12345678U;
+	unsigned long long target_blk = 0;
+
+	for (int i = 0; i < 20000; i++) {
+		unsigned long long foff = (base + i) * B;
+		if (i % 2 == 0) {
+			struct file_clone_range r = {
+				.src_fd = f,
+				.src_offset = (unsigned long long)(i % 512) * B,
+				.src_length = B,
+				.dest_offset = foff,
+			};
+			OK(ioctl(d, FICLONERANGE, &r));
+		} else {
+			rng = rng * 1664525U + 1013904223U;
+			unsigned long long dblk = (rng >> 8) % 8000;
+			if (i == 19999)
+				target_blk = dblk;
+			add_clone(s, d, foff, dblk * B);
+		}
+	}
+	OK(syncfs(s));
+	query_clones(s, target_blk * B + 13, 0, 3, 0, "pos-qcow2-10000");
+	query_clones(s, target_blk * B + 13,
+		     BTRFS_LOGICAL_INO_ARGS_IGNORE_OFFSET, 3, 0,
+		     "pos-qcow2-10000-ignore");
+	close(f);
+	close(d);
+	close(s);
+}
+
+/* Split positive refs (500 refs x count=8), delayed DROP, snapshot + CoW */
+static void run_pos_split(void)
+{
+	int s, d;
+	setup_source(&s, &d, NULL, 0);
+	unsigned long long base = 100000ULL;
+	int n = 4000;
+
+	for (int i = 0; i < n; i++) {
+		int g = i % 500;
+		unsigned long long dblk = 20000 + i - g;
+		add_clone(s, d, (base + i) * B, dblk * B);
+	}
+	OK(syncfs(s));
+	query_clones(s, 22000 * B + 123, 0, 5, 0, "pos-split-4000-hit");
+	query_clones(s, 100 * B + 5, 0, 5, 0, "pos-split-4000-miss");
+	query_clones(s, 22000 * B + 123, BTRFS_LOGICAL_INO_ARGS_IGNORE_OFFSET,
+		     5, 0, "pos-split-4000-ignore");
+
+	for (int i = 0; i < 1000; i += 2) {
+		OK(fallocate(d, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+			     (base + i) * B, B));
+		clones[i].data_off = ~0ULL;
+	}
+	query_clones(s, 22000 * B + 123, 0, 3, 0, "pos-split-4000-delayed-drop");
+	OK(syncfs(s));
+
+	int dir = open(".", O_RDONLY | O_DIRECTORY);
+	OK(dir);
+	struct btrfs_ioctl_vol_args_v2 snap = { .fd = dir, .name = "snap" };
+	OK(ioctl(dir, BTRFS_IOC_SNAP_CREATE_V2, &snap));
+	OK(syncfs(s));
+	{
+		struct file_clone_range r = {
+			.src_fd = s,
+			.src_offset = clones[2001].data_off,
+			.src_length = B,
+			.dest_offset = clones[2001].file_off,
+		};
+		OK(ioctl(d, FICLONERANGE, &r));
+	}
+	OK(syncfs(s));
+	query_clones(s, 22000 * B + 123, 0, 5, 1, "pos-split-4000-snap-cow");
+	close(dir);
+	close(d);
+	close(s);
+}
+
+/* Mixed wrapped + positive overlapping in the same inode */
+static void run_mixed_wrapped_pos(void)
+{
+	int s, d;
+	setup_source(&s, &d, NULL, 0);
+
+	for (int i = 0; i < 5000; i++)
+		add_clone(s, d, i * B, (20000 + (i % 7)) * B);
+	for (int i = 0; i < 5000; i++)
+		add_clone(s, d, (50000 + i) * B, (20000 + (i % 7)) * B);
+	OK(syncfs(s));
+	query_clones(s, 20003 * B + 99, 0, 5, 0, "mixed-wrap-pos-10000");
+	query_clones(s, 20003 * B + 99, BTRFS_LOGICAL_INO_ARGS_IGNORE_OFFSET, 5,
+		     0, "mixed-wrap-pos-10000-ignore");
+	close(d);
+	close(s);
+}
+
+/* Sparse non-overlapping positive refs (regression guard + jump test) */
+static void run_pos_sparse(void)
+{
+	int s, d, f;
+	setup_source(&s, &d, &f, 0);
+
+	for (int i = 0; i < 20000; i++) {
+		unsigned long long foff = (unsigned long long)i * B;
+		if (i % 400 == 0) {
+			add_clone(s, d, foff, 0);
+		} else {
+			struct file_clone_range r = {
+				.src_fd = f,
+				.src_offset = (unsigned long long)(i % 512) * B,
+				.src_length = B,
+				.dest_offset = foff,
+			};
+			OK(ioctl(d, FICLONERANGE, &r));
+		}
+	}
+	OK(syncfs(s));
+	query_clones(s, 17, 0, 5, 0, "pos-sparse-50-in-20k");
+
+	for (int i = 0; i < 1000; i++) {
+		unsigned long long foff = (100000ULL + i * 2) * B;
+		add_clone(s, d, foff, 0);
+	}
+	for (int i = 0; i < 100; i++) {
+		unsigned long long foff = (1024ULL * 1024ULL * (i + 1)) * B;
+		add_clone(s, d, foff, 0);
+	}
+	OK(syncfs(s));
+	query_clones(s, 17, 0, 5, 0, "pos-sparse-inleaf+4G-gaps");
+	close(f);
 	close(d);
 	close(s);
 }
@@ -406,6 +691,11 @@ int main(void)
 	run_phase("/dev/vdc", NULL, run_split);
 	run_phase("/dev/vdd", NULL, run_mixed);
 	run_phase("/dev/vde", "compress-force=zstd", run_zstd);
+	run_phase("/dev/vdf", NULL, run_pos_overlap);
+	run_phase("/dev/vdg", NULL, run_pos_qcow2);
+	run_phase("/dev/vdh", NULL, run_pos_split);
+	run_phase("/dev/vdi", NULL, run_mixed_wrapped_pos);
+	run_phase("/dev/vdj", NULL, run_pos_sparse);
 
 	puts("COMPLETE");
 	reboot(RB_POWER_OFF);
@@ -414,14 +704,14 @@ int main(void)
 EOF
 
 mkdir -p "$WORK"/root/{dev,proc,sys,mnt,bin}
-gcc -O2 "$WORK/bench.c" -o "$WORK/root/init"
+gcc -O2 -Wall -Wextra "$WORK/bench.c" -o "$WORK/root/init"
 ldd "$WORK/root/init" | awk '{for(i=1;i<=NF;i++) if ($i~/^\//) print $i}' | while read -r f; do
 	install -D "$f" "$WORK/root$f"
 done
 (cd "$WORK/root" && find . | cpio -o -H newc --quiet > "$WORK/initrd")
 
 DRIVES=()
-for d in a b c d e; do
+for d in a b c d e f g h i j; do
 	truncate -s 2G "$WORK/disk_$d"
 	mkfs.btrfs -q -f "$WORK/disk_$d"
 	DRIVES+=(-drive "file=$WORK/disk_$d,format=raw,if=virtio")
